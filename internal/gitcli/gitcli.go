@@ -19,6 +19,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/ojilon/RepoHub/internal/procattr"
 )
 
 // DefaultTimeout is applied when a call passes no context deadline.
@@ -111,7 +113,7 @@ func (r *Runner) OutputAllowFail(ctx context.Context, args ...string) (stdout []
 	cmd.Env = r.env()
 	// Never prompt (offline-first app: a password prompt would hang).
 	cmd.Env = append(cmd.Env, "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=")
-	setSysProcAttr(cmd)
+	procattr.Set(cmd)
 
 	var outBuf, errBuf bytes.Buffer
 	cmd.Stdout = &outBuf
