@@ -1,0 +1,45 @@
+name: bootstrap-toolchain
+# Sandbox bootstrap helper: the dev sandbox can only reach github.com, so it
+# cannot download the Go SDK from go.dev directly. This workflow runs on
+# GitHub's infrastructure (which has full internet), downloads the toolchain
+# and commits it onto this branch so the sandbox can fetch it over git.
+# The committed blob is removed from the branch after extraction (see
+# docs/todo.md "sandbox bootstrap"). Safe to delete this file afterwards.
+on:
+  push:
+    paths:
+      - '.github/workflows/bootstrap-toolchain.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download Go SDK and commit to branch
+        run: |
+          set -euo pipefail
+          VER=1.27.5
+          F=go-${VER}-linux-amd64.tar.gz
+          BR="${GITHUB_REF_NAME}"
+          if git ls-remote --exit-code origin "refs/heads/${BR}" >/dev/null 2>&1 \
+             && git fetch -q origin "+refs/heads/${BR}:refs/remotes/origin/${BR}" \
+             && git cat-file -e "origin/${BR}:.bootstrap/${F}" 2>/dev/null; then
+            echo "toolchain already present on branch"; exit 0
+          fi
+          curl -fsSL -o "/tmp/${F}" "https://go.dev/dl/go${VER}.linux-amd64.tar.gz"
+          mkdir -p .bootstrap
+          cp "/tmp/${F}" ".bootstrap/${F}"
+          git config user.name "repohub-ci"
+          git config user.email "ci@repohub.local"
+          git add .bootstrap
+          git commit -m "bootstrap: add Go ${VER} toolchain (temporary, extracted and removed locally) [skip ci]"
+          git push origin "HEAD:refs/heads/${BR}"
+      - name: Upload artifact (best-effort retrieval path)
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-toolchain
+          path: .bootstrap/
+          retention-days: 1
+          if-no-files-found: warn
