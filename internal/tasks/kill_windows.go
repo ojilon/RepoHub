@@ -3,6 +3,7 @@
 package tasks
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"strconv"
@@ -37,7 +38,7 @@ func setupKill(cmd *exec.Cmd) {
 		}
 		// Fallback: kill the shell itself.
 		if err := cmd.Process.Kill(); err != nil {
-			if os.IsProcessDone(err) {
+			if errors.Is(err, os.ErrProcessDone) {
 				return os.ErrProcessDone
 			}
 			return err
