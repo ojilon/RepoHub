@@ -14,6 +14,7 @@ package netstate
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"strings"
 	"sync"
@@ -205,4 +206,32 @@ func DepthFor(policyWifiDepth, policyCellularDepth int, kind ConnectionKind) int
 	default:
 		return policyWifiDepth
 	}
+}
+
+// LocalIPv4 returns the first non-loopback IPv4 address (for the terminal
+// banner of repohub serve); "" when none is found.
+func LocalIPv4() (string, error) {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return "", err
+	}
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			ipnet, ok := a.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			if v4 := ipnet.IP.To4(); v4 != nil && !v4.IsLoopback() {
+				return v4.String(), nil
+			}
+		}
+	}
+	return "", fmt.Errorf("no non-loopback IPv4 address")
 }
