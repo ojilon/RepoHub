@@ -163,7 +163,11 @@ func (h *Hub) snapFor(git *gitcli.Runner, r *repos.Repo) *stats.Snapshot {
 // ---------- repositories ----------
 
 func (h *Hub) ListRepos(ctx context.Context) ([]repos.Repo, error) {
-	return h.app.Repos.List()
+	list, err := h.app.Repos.List()
+	if err == nil && list == nil {
+		list = []repos.Repo{}
+	}
+	return list, err
 }
 
 func (h *Hub) AddRepo(ctx context.Context, path string) (*repos.Repo, error) {
@@ -369,7 +373,11 @@ func (h *Hub) Commits(ctx context.Context, id int64, ref string, limit int) ([]g
 	if err != nil {
 		return nil, err
 	}
-	return gr.LogFrom(ref, limit)
+	commits, err := gr.LogFrom(ref, limit)
+	if err == nil && commits == nil {
+		commits = []gitread.Commit{}
+	}
+	return commits, err
 }
 
 type DiffResult struct {
@@ -424,7 +432,11 @@ func (h *Hub) Deps(ctx context.Context, id int64) ([]deps.Manifest, error) {
 // ---------- pull requests ----------
 
 func (h *Hub) PRList(ctx context.Context, id int64, status string) ([]prs.PR, error) {
-	return h.app.PRs.List(id, status)
+	list, err := h.app.PRs.List(id, status)
+	if err == nil && list == nil {
+		list = []prs.PR{}
+	}
+	return list, err
 }
 
 func (h *Hub) CreatePR(ctx context.Context, id int64, base, head, title, description string) (*prs.PR, error) {
@@ -625,6 +637,9 @@ func (h *Hub) SyncConflicts(ctx context.Context, id int64) ([]string, error) {
 			files = append(files, l)
 		}
 	}
+	if files == nil {
+		files = []string{}
+	}
 	return files, nil
 }
 
@@ -659,7 +674,11 @@ func (h *Hub) TaskDefs(ctx context.Context, id int64) ([]tasks.Def, error) {
 	if err != nil {
 		return nil, err
 	}
-	return tasks.LoadDefs(r.Path)
+	defs, err := tasks.LoadDefs(r.Path)
+	if err == nil && defs == nil {
+		defs = []tasks.Def{}
+	}
+	return defs, err
 }
 
 func (h *Hub) RunTask(ctx context.Context, id int64, name string) (*tasks.Run, error) {

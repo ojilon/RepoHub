@@ -18,6 +18,7 @@ import (
 	"github.com/ojilon/RepoHub/internal/appdata"
 	"github.com/ojilon/RepoHub/internal/core"
 	"github.com/ojilon/RepoHub/internal/netstate"
+	"github.com/ojilon/RepoHub/internal/prs"
 	"github.com/ojilon/RepoHub/internal/repos"
 	"github.com/ojilon/RepoHub/internal/tasks"
 )
@@ -229,6 +230,9 @@ func (s *Server) handleRepos(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if list == nil {
+		list = []repos.Repo{} // JSON arrays, never null
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"repos": list})
 }
 
@@ -287,6 +291,9 @@ func (s *Server) handlePRList(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if list == nil {
+		list = []prs.PR{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"prs": list})
 }
 
@@ -331,7 +338,13 @@ func (s *Server) handleTaskList(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if defs == nil {
+		defs = []tasks.Def{}
+	}
 	runs := s.app.Tasks.List()
+	if runs == nil {
+		runs = []*tasks.Run{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"tasks": defs, "runs": runs})
 }
 
