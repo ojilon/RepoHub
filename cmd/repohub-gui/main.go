@@ -22,9 +22,14 @@ import (
 var assets embed.FS
 
 func main() {
+	hub := newHub()
+
 	app := application.New(application.Options{
 		Name:        "RepoHub",
 		Description: "Local-first GitHub-like repository manager",
+		Services: []application.Service{
+			application.NewService(hub),
+		},
 		Assets: application.AssetOptions{
 			Handler: application.BundledAssetFileServer(assets),
 		},

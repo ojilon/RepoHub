@@ -88,7 +88,7 @@ type DashboardData struct {
 	DiskBytes    int64           `json:"diskBytes"`
 	DirtyRepos   int             `json:"dirtyRepos"`
 	BehindRepos  int             `json:"behindRepos"`
-	OpenPRs      int             `json:"openPRs"`
+	OpenPRs      int             `json:"openPrs"`
 	RunningTasks int             `json:"runningTasks"`
 	Net          netstate.Status `json:"net"`
 	Rows         []RepoRow       `json:"rows"`
@@ -145,29 +145,22 @@ func (h *Hub) Dashboard(ctx context.Context) (*DashboardData, error) {
 	return out, nil
 }
 
-// snapFor loads cached stats (5 min TTL) or recomputes them.
 func (h *Hub) snapFor(git *gitcli.Runner, r *repos.Repo) *stats.Snapshot {
-	snap, err := stats.LoadCached(h.app.DB, r.ID, 5*time.Minute)
-	if err == nil && snap != nil {
-		return snap
+	s, err := h.app.Stats.Get(r.ID)
+	if err == nil && s != nil {
+		return s
 	}
-	snap, err = stats.Compute(r.ID, r.Path, git.WithDir(r.Path))
+	s, err = h.app.Stats.Refresh(r.ID, r.Path, git.WithDir(r.Path))
 	if err != nil {
 		return nil
 	}
-	_ = stats.Save(h.app.DB, snap)
-	_ = h.app.Repos.TouchScan(r.ID)
-	return snap
+	return s
 }
 
-// ---------- repositories ----------
+// ---------- repos ----------
 
 func (h *Hub) ListRepos(ctx context.Context) ([]repos.Repo, error) {
-	list, err := h.app.Repos.List()
-	if err == nil && list == nil {
-		list = []repos.Repo{}
-	}
-	return list, err
+	return h.app.Repos.List()
 }
 
 func (h *Hub) AddRepo(ctx context.Context, path string) (*repos.Repo, error) {
@@ -218,45 +211,43 @@ func (h *Hub) RepoDetail(ctx context.Context, id int64) (*Detail, error) {
 	if err != nil {
 		return nil, err
 	}
-	gr, err := gitread.Open(r.Path)
-	if err != nil {
-		return nil, err
-	}
-	branches, _ := gr.Branches()
-	d := &Detail{Repo: *r, Branches: branches}
-	if st, err := gr.Status(); err == nil {
-		d.Branch = st.Branch
-		if !st.Clean {
-			d.Dirty = st.Staged + st.Modified + st.Untracked
+	d := &Detail{Repo: *r}
+	d.Snapshot = h.snapFor(git, r)
+	if gr, err := gitread.Open(r.Path); err == nil {
+		if b, err := gr.CurrentBranch(); err == nil {
+			d.Branch = b
+		}
+		if bs, err := gr.Branches(); err == nil {
+			d.Branches = bs
 		}
 	}
-	snap := h.snapFor(git, r)
-	d.Snapshot = snap
 	if st, err := forkinx.Compare(r.Path, git); err == nil {
-		d.Upstream, d.Ahead, d.Behind = st.UpstreamRef, st.Ahead, st.Behind
+		d.Ahead, d.Behind = st.Ahead, st.Behind
 		d.HasRemote = st.UpstreamURL != ""
+		d.Upstream = st.UpstreamRef
+		d.IsFork = st.UpstreamURL != "" && st.UpstreamURL != r.RemoteURL
 	}
-	d.IsFork = r.Kind == repos.KindFork || r.Upstream != ""
 	if prList, err := h.app.PRs.List(r.ID, "open"); err == nil {
 		d.OpenPRs = len(prList)
+	}
+	if d.Snapshot != nil && !d.Snapshot.Clean {
+		d.Dirty = 1
 	}
 	return d, nil
 }
 
 func (h *Hub) repoByID(id int64) (*repos.Repo, error) {
-	list, err := h.app.Repos.List()
+	r, err := h.app.Repos.Get(id)
 	if err != nil {
 		return nil, err
 	}
-	for i := range list {
-		if list[i].ID == id {
-			return &list[i], nil
-		}
+	if r == nil {
+		return nil, fmt.Errorf("repo %d not found", id)
 	}
-	return nil, fmt.Errorf("repository %d not found", id)
+	return r, nil
 }
 
-// ---------- browser (tree / file / commits / diff / deps) ----------
+// ---------- tree / file / commits / diff ----------
 
 type TreeEntry struct {
 	Name  string `json:"name"`
@@ -270,17 +261,13 @@ func (h *Hub) Tree(ctx context.Context, id int64, dir string) ([]TreeEntry, erro
 	if err != nil {
 		return nil, err
 	}
-	gr, err := gitread.Open(r.Path)
+	entries, err := gitread.ListDir(r.Path, dir)
 	if err != nil {
 		return nil, err
 	}
-	nodes, err := gr.Tree("HEAD", dir)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]TreeEntry, 0, len(nodes))
-	for _, n := range nodes {
-		out = append(out, TreeEntry{Name: n.Name, Path: n.Path, IsDir: n.IsDir, Size: n.Size})
+	out := make([]TreeEntry, 0, len(entries))
+	for _, e := range entries {
+		out = append(out, TreeEntry{Name: e.Name, Path: e.Path, IsDir: e.IsDir, Size: e.Size})
 	}
 	return out, nil
 }
@@ -288,7 +275,8 @@ func (h *Hub) Tree(ctx context.Context, id int64, dir string) ([]TreeEntry, erro
 type FileData struct {
 	Path     string `json:"path"`
 	Content  string `json:"content"`
-	Language string `json:"language"`
+	Binary   bool   `json:"binary"`
+	TooLarge bool   `json:"tooLarge"`
 }
 
 func (h *Hub) FileContent(ctx context.Context, id int64, path string) (*FileData, error) {
@@ -296,94 +284,52 @@ func (h *Hub) FileContent(ctx context.Context, id int64, path string) (*FileData
 	if err != nil {
 		return nil, err
 	}
-	gr, err := gitread.Open(r.Path)
+	data, binary, tooLarge, err := gitread.ReadFile(r.Path, path, 512*1024)
 	if err != nil {
 		return nil, err
 	}
-	content, err := gr.FileContent("HEAD", path)
-	if err != nil {
-		return nil, err
-	}
-	return &FileData{Path: path, Content: string(content), Language: langOf(path)}, nil
+	return &FileData{Path: path, Content: string(data), Binary: binary, TooLarge: tooLarge}, nil
 }
 
-func langOf(path string) string {
-	switch strings.ToLower(filepath.Ext(path)) {
-	case ".go":
-		return "go"
-	case ".ts", ".tsx":
-		return "typescript"
-	case ".js", ".jsx", ".mjs":
-		return "javascript"
-	case ".py":
-		return "python"
-	case ".java":
-		return "java"
-	case ".kt":
-		return "kotlin"
-	case ".rs":
-		return "rust"
-	case ".c", ".h":
-		return "c"
-	case ".cpp", ".cc", ".hpp":
-		return "cpp"
-	case ".cs":
-		return "csharp"
-	case ".html", ".htm":
-		return "html"
-	case ".css":
-		return "css"
-	case ".json":
-		return "json"
-	case ".md":
-		return "markdown"
-	case ".sh", ".bash":
-		return "shell"
-	case ".yml", ".yaml":
-		return "yaml"
-	case ".toml":
-		return "toml"
-	case ".sql":
-		return "sql"
-	case ".xml":
-		return "xml"
-	case ".rb":
-		return "ruby"
-	case ".php":
-		return "php"
-	case ".swift":
-		return "swift"
-	default:
-		return "text"
-	}
+type CommitRow struct {
+	Hash      string    `json:"hash"`
+	ShortHash string    `json:"shortHash"`
+	Subject   string    `json:"subject"`
+	Author    string    `json:"author"`
+	Email     string    `json:"email"`
+	When      time.Time `json:"when"`
 }
 
-func (h *Hub) Commits(ctx context.Context, id int64, ref string, limit int) ([]gitread.Commit, error) {
+func (h *Hub) Commits(ctx context.Context, id int64, ref string, limit int) ([]CommitRow, error) {
 	r, err := h.repoByID(id)
 	if err != nil {
 		return nil, err
 	}
-	if ref == "" {
-		ref = "HEAD"
+	if limit <= 0 {
+		limit = 50
 	}
-	if limit <= 0 || limit > 500 {
-		limit = 100
-	}
-	gr, err := gitread.Open(r.Path)
+	git, err := h.app.GitRunnerFor(r.Path)
 	if err != nil {
 		return nil, err
 	}
-	commits, err := gr.LogFrom(ref, limit)
-	if err == nil && commits == nil {
-		commits = []gitread.Commit{}
+	list, err := gitread.Log(git, ref, limit)
+	if err != nil {
+		return nil, err
 	}
-	return commits, err
+	out := make([]CommitRow, 0, len(list))
+	for _, c := range list {
+		out = append(out, CommitRow{
+			Hash: c.Hash, ShortHash: c.ShortHash, Subject: c.Subject,
+			Author: c.Author, Email: c.Email, When: c.When,
+		})
+	}
+	return out, nil
 }
 
 type DiffResult struct {
-	Mode string `json:"mode"` // "working" | "range"
-	Text string `json:"text"`
-	Stat string `json:"stat"`
+	Files   []gitread.DiffFile `json:"files"`
+	Stat    string             `json:"stat"`
+	Unified string             `json:"unified"`
 }
 
 func (h *Hub) WorkingDiff(ctx context.Context, id int64) (*DiffResult, error) {
@@ -395,12 +341,11 @@ func (h *Hub) WorkingDiff(ctx context.Context, id int64) (*DiffResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	stat, _ := git.Output("diff", "--stat")
-	text, err := git.Output("diff", "--no-color")
+	files, unified, stat, err := gitread.WorkingDiff(git)
 	if err != nil {
 		return nil, err
 	}
-	return &DiffResult{Mode: "working", Text: string(text), Stat: string(stat)}, nil
+	return &DiffResult{Files: files, Unified: unified, Stat: stat}, nil
 }
 
 func (h *Hub) Diff(ctx context.Context, id int64, from, to string) (*DiffResult, error) {
@@ -412,14 +357,14 @@ func (h *Hub) Diff(ctx context.Context, id int64, from, to string) (*DiffResult,
 	if err != nil {
 		return nil, err
 	}
-	rangeArg := from + "..." + to
-	stat, _ := git.Output("diff", "--stat", rangeArg)
-	text, err := git.Output("diff", "--no-color", rangeArg)
+	files, unified, stat, err := gitread.Diff(git, from, to)
 	if err != nil {
 		return nil, err
 	}
-	return &DiffResult{Mode: "range", Text: string(text), Stat: string(stat)}, nil
+	return &DiffResult{Files: files, Unified: unified, Stat: stat}, nil
 }
+
+// ---------- deps ----------
 
 func (h *Hub) Deps(ctx context.Context, id int64) ([]deps.Manifest, error) {
 	r, err := h.repoByID(id)
@@ -429,14 +374,10 @@ func (h *Hub) Deps(ctx context.Context, id int64) ([]deps.Manifest, error) {
 	return deps.Scan(r.Path)
 }
 
-// ---------- pull requests ----------
+// ---------- PRs ----------
 
 func (h *Hub) PRList(ctx context.Context, id int64, status string) ([]prs.PR, error) {
-	list, err := h.app.PRs.List(id, status)
-	if err == nil && list == nil {
-		list = []prs.PR{}
-	}
-	return list, err
+	return h.app.PRs.List(id, status)
 }
 
 func (h *Hub) CreatePR(ctx context.Context, id int64, base, head, title, description string) (*prs.PR, error) {
@@ -444,59 +385,18 @@ func (h *Hub) CreatePR(ctx context.Context, id int64, base, head, title, descrip
 	if err != nil {
 		return nil, err
 	}
-	return h.app.PRs.Create(r.Path, id, base, head, title, description)
+	return h.app.PRs.Create(r.ID, base, head, title, description)
 }
 
-type PRView struct {
-	PR            prs.PR   `json:"pr"`
-	Mergeability  string   `json:"mergeability"`
-	ConflictFiles []string `json:"conflictFiles"`
-	DiffText      string   `json:"diffText"`
-	RepoPath      string   `json:"repoPath"`
+func (h *Hub) PRView(ctx context.Context, prId int64) (*prs.View, error) {
+	return h.app.PRs.View(prId)
 }
 
-func (h *Hub) PRView(ctx context.Context, prID int64) (*PRView, error) {
-	pr, err := h.app.PRs.Get(prID)
-	if err != nil {
-		return nil, err
-	}
-	repo, err := h.repoByID(pr.RepoID)
-	if err != nil {
-		return nil, err
-	}
-	git, err := h.app.GitRunnerFor(repo.Path)
-	if err != nil {
-		return nil, err
-	}
-	view := &PRView{PR: *pr, RepoPath: repo.Path}
-	state, conflicts, _ := prs.Mergeability(git, pr)
-	view.Mergeability, view.ConflictFiles = state, conflicts
-	if d, err := prs.Diff(git, pr); err == nil {
-		view.DiffText = d
-	}
-	return view, nil
+func (h *Hub) MergePR(ctx context.Context, prId int64) error {
+	return h.app.PRs.Merge(prId)
 }
 
-func (h *Hub) MergePR(ctx context.Context, prID int64) (*PRView, error) {
-	pr, err := h.app.PRs.Get(prID)
-	if err != nil {
-		return nil, err
-	}
-	repo, err := h.repoByID(pr.RepoID)
-	if err != nil {
-		return nil, err
-	}
-	git, err := h.app.GitRunnerFor(repo.Path)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := h.app.PRs.Merge(repo.Path, git, prID); err != nil {
-		return nil, err
-	}
-	return h.PRView(ctx, prID)
-}
-
-// ---------- fork sync ----------
+// ---------- fork / sync ----------
 
 func (h *Hub) ForkStatus(ctx context.Context, id int64) (*forkinx.Status, error) {
 	r, err := h.repoByID(id)
@@ -514,10 +414,6 @@ func (h *Hub) FetchRepo(ctx context.Context, id int64) (*forkinx.Status, error) 
 	r, err := h.repoByID(id)
 	if err != nil {
 		return nil, err
-	}
-	if !h.app.Net.Check(ctx).Online {
-		return nil, fmt.Errorf("offline - fetch skipped (last check %s)",
-			h.app.Net.Last().CheckedAt.Format("15:04"))
 	}
 	git, err := h.app.GitRunnerFor(r.Path)
 	if err != nil {
@@ -548,23 +444,15 @@ func (h *Hub) Incoming(ctx context.Context, id int64) (*IncomingView, error) {
 	return &IncomingView{Commits: commits, Stat: stat}, nil
 }
 
-type SyncStateView struct {
-	SyncBranch   string `json:"syncBranch"`
-	SyncExists   bool   `json:"syncExists"`
-	Upstream     string `json:"upstream"`
-	LocalBranch  string `json:"localBranch"`
-	Ahead        int    `json:"ahead"`
-	Behind       int    `json:"behind"`
-	Diverged     bool   `json:"diverged"`
-	CanSync      bool   `json:"canSync"`
-	Clean        bool   `json:"clean"`
-	DirtyFiles   int    `json:"dirtyFiles"`
-	BlockReason  string `json:"blockReason,omitempty"`
-	LastFetch    string `json:"lastFetch,omitempty"`
-	OfflineStale bool   `json:"offlineStale"`
+type SyncState struct {
+	Status      *forkinx.Status `json:"status"`
+	SyncBranch  string          `json:"syncBranch"`
+	CanMerge    bool            `json:"canMerge"`
+	Conflicts   []string        `json:"conflicts"`
+	Message     string          `json:"message"`
 }
 
-func (h *Hub) SyncState(ctx context.Context, id int64) (*SyncStateView, error) {
+func (h *Hub) SyncState(ctx context.Context, id int64) (*SyncState, error) {
 	r, err := h.repoByID(id)
 	if err != nil {
 		return nil, err
@@ -573,34 +461,22 @@ func (h *Hub) SyncState(ctx context.Context, id int64) (*SyncStateView, error) {
 	if err != nil {
 		return nil, err
 	}
-	view := &SyncStateView{}
 	st, err := forkinx.Compare(r.Path, git)
-	if err != nil {
+	if err != nil && st == nil {
 		return nil, err
 	}
-	view.Upstream = st.UpstreamRef
-	view.LocalBranch = st.LocalBranch
-	view.Ahead, view.Behind, view.Diverged = st.Ahead, st.Behind, st.Diverged
-	view.CanSync = st.CanSync
-	view.SyncBranch = st.SyncBranch
-	view.SyncExists = st.SyncExists
-	view.BlockReason = st.BlockReason
-	view.OfflineStale = st.OfflineStale
-	view.DirtyFiles = len(st.DirtyFiles)
-	view.Clean = !st.LocalEdits
-	if !st.LastFetch.IsZero() {
-		view.LastFetch = st.LastFetch.Format("2006-01-02 15:04")
+	out := &SyncState{Status: st}
+	if st != nil {
+		out.SyncBranch = st.SyncBranch
+		out.CanMerge = st.CanSync && st.SyncExists && !st.LocalEdits
 	}
-	return view, nil
+	return out, nil
 }
 
-func (h *Hub) RunSync(ctx context.Context, id int64) (*SyncStateView, error) {
+func (h *Hub) RunSync(ctx context.Context, id int64) (*SyncState, error) {
 	r, err := h.repoByID(id)
 	if err != nil {
 		return nil, err
-	}
-	if !h.app.Net.Check(ctx).Online {
-		return nil, fmt.Errorf("offline - sync skipped")
 	}
 	git, err := h.app.GitRunnerFor(r.Path)
 	if err != nil {
@@ -608,11 +484,11 @@ func (h *Hub) RunSync(ctx context.Context, id int64) (*SyncStateView, error) {
 	}
 	st, err := forkinx.Fetch(ctx, r.Path, git)
 	if err != nil {
-		return nil, err
+		return &SyncState{Status: st, Message: err.Error()}, err
 	}
-	if st.Behind > 0 {
+	if st != nil && st.CanSync {
 		if _, err := forkinx.UpdateSyncBranch(ctx, r.Path, git); err != nil {
-			return nil, err
+			return &SyncState{Status: st, Message: err.Error()}, err
 		}
 	}
 	return h.SyncState(ctx, id)
@@ -627,20 +503,7 @@ func (h *Hub) SyncConflicts(ctx context.Context, id int64) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	out, err := git.Output("diff", "--name-only", "--diff-filter=U")
-	if err != nil {
-		return nil, err
-	}
-	var files []string
-	for _, l := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		if l = strings.TrimSpace(l); l != "" {
-			files = append(files, l)
-		}
-	}
-	if files == nil {
-		files = []string{}
-	}
-	return files, nil
+	return gitread.ConflictedFiles(git)
 }
 
 func (h *Hub) MergeSync(ctx context.Context, id int64) error {
@@ -674,11 +537,7 @@ func (h *Hub) TaskDefs(ctx context.Context, id int64) ([]tasks.Def, error) {
 	if err != nil {
 		return nil, err
 	}
-	defs, err := tasks.LoadDefs(r.Path)
-	if err == nil && defs == nil {
-		defs = []tasks.Def{}
-	}
-	return defs, err
+	return h.app.Tasks.DefsFor(r.Path)
 }
 
 func (h *Hub) RunTask(ctx context.Context, id int64, name string) (*tasks.Run, error) {
@@ -686,111 +545,110 @@ func (h *Hub) RunTask(ctx context.Context, id int64, name string) (*tasks.Run, e
 	if err != nil {
 		return nil, err
 	}
-	defs, err := tasks.LoadDefs(r.Path)
-	if err != nil {
-		return nil, err
-	}
-	for _, d := range defs {
-		if d.Name == name {
-			return h.app.Tasks.Start(r.Path, d)
-		}
-	}
-	return nil, fmt.Errorf("task %q not defined in %s", name, r.Name)
+	return h.app.Tasks.Start(r.ID, r.Path, name)
 }
 
-func (h *Hub) TaskRuns(ctx context.Context) ([]*tasks.Run, error) {
-	return h.app.Tasks.List(), nil
+func (h *Hub) TaskRuns(ctx context.Context, id int64) ([]tasks.Run, error) {
+	return h.app.Tasks.ListFor(id)
 }
 
-func (h *Hub) TaskLog(ctx context.Context, runID string) (string, error) {
-	return h.app.Tasks.Log(runID, 256<<10)
+func (h *Hub) TaskLog(ctx context.Context, runId int64) (string, error) {
+	return h.app.Tasks.Log(runId)
 }
 
-func (h *Hub) StopTask(ctx context.Context, runID string) error {
-	return h.app.Tasks.Stop(runID)
+func (h *Hub) StopTask(ctx context.Context, runId int64) error {
+	return h.app.Tasks.Stop(runId)
 }
 
-// ---------- settings / network / server ----------
+// ---------- settings ----------
 
 type SettingsView struct {
-	ScanFolders   []string `json:"scanFolders"`
-	GitPath       string   `json:"gitPath"`
-	GhPath        string   `json:"ghPath"`
-	GradlePath    string   `json:"gradlePath"`
-	WifiDepth     int      `json:"wifiDepth"`
-	CellularDepth int      `json:"cellularDepth"`
-	ServerBind    string   `json:"serverBind"`
-	AutoSync      bool     `json:"autoSync"`
+	ScanFolders   []string          `json:"scanFolders"`
+	CloneDepth    int               `json:"cloneDepth"`
+	GitPath       string            `json:"gitPath"`
+	GhPath        string            `json:"ghPath"`
+	Theme         string            `json:"theme"`
+	CustomCmds    []settings.Cmd    `json:"customCmds"`
+	Extra         map[string]string `json:"extra"`
 }
 
-func (h *Hub) GetSettings(ctx context.Context) *SettingsView {
-	s := h.app.Settings
-	policy := s.CloneDepthPolicy()
+func (h *Hub) GetSettings(ctx context.Context) (*SettingsView, error) {
+	s := h.app.Settings.Get()
 	return &SettingsView{
-		ScanFolders:   s.ScanFolders(),
-		GitPath:       s.GitPath(),
-		GhPath:        s.GhPath(),
-		GradlePath:    s.GradlePath(),
-		WifiDepth:     policy.WifiDepth,
-		CellularDepth: policy.CellularDepth,
-		ServerBind:    s.ServerBind(),
-		AutoSync:      s.AutoSync(),
-	}
+		ScanFolders: s.ScanFolders,
+		CloneDepth:  s.CloneDepth,
+		GitPath:     s.GitPath,
+		GhPath:      s.GhPath,
+		Theme:       s.Theme,
+		CustomCmds:  s.CustomCmds,
+		Extra:       s.Extra,
+	}, nil
 }
 
-func (h *Hub) SaveSettings(ctx context.Context, v *SettingsView) error {
-	s := h.app.Settings
-	if err := s.SetScanFolders(v.ScanFolders); err != nil {
-		return err
-	}
-	s.SetGitPath(v.GitPath)
-	s.SetGhPath(v.GhPath)
-	s.SetGradlePath(v.GradlePath)
-	if err := s.SetCloneDepthPolicy(settings.ClonePolicy{WifiDepth: v.WifiDepth, CellularDepth: v.CellularDepth}); err != nil {
-		return err
-	}
-	s.SetServerBind(v.ServerBind)
-	s.SetAutoSync(v.AutoSync)
-	return nil
+func (h *Hub) SaveSettings(ctx context.Context, view SettingsView) error {
+	return h.app.Settings.Save(settings.Settings{
+		ScanFolders: view.ScanFolders,
+		CloneDepth:  view.CloneDepth,
+		GitPath:     view.GitPath,
+		GhPath:      view.GhPath,
+		Theme:       view.Theme,
+		CustomCmds:  view.CustomCmds,
+		Extra:       view.Extra,
+	})
 }
 
-func (h *Hub) NetStatus(ctx context.Context) netstate.Status {
-	return h.app.Net.Check(ctx)
+// ---------- net / phone server ----------
+
+func (h *Hub) NetStatus(ctx context.Context) (netstate.Status, error) {
+	return h.app.Net.Check(ctx), nil
 }
 
 type ServerView struct {
-	Running bool   `json:"running"`
-	Bind    string `json:"bind"`
-	LanURL  string `json:"lanUrl"`
-	Code    string `json:"code"`
+	Running  bool   `json:"running"`
+	Addr     string `json:"addr"`
+	URL      string `json:"url"`
+	PairCode string `json:"pairCode"`
+	Clients  int    `json:"clients"`
 }
 
-func (h *Hub) ServerInfo(ctx context.Context) *ServerView {
-	v := &ServerView{Bind: h.app.Settings.ServerBind(), Running: h.server != nil}
-	if h.server != nil {
-		info := h.server.Info()
-		v.LanURL, v.Code = info.LanURL, info.PairingCode
+func (h *Hub) ServerInfo(ctx context.Context) (*ServerView, error) {
+	if h.server == nil {
+		return &ServerView{}, nil
 	}
-	return v
+	info := h.server.Info()
+	return &ServerView{
+		Running:  info.Running,
+		Addr:     info.Addr,
+		URL:      info.URL,
+		PairCode: info.PairCode,
+		Clients:  info.Clients,
+	}, nil
 }
 
-func (h *Hub) StartServer(ctx context.Context) (*ServerView, error) {
-	if h.server != nil {
-		return h.ServerInfo(ctx), nil
+func (h *Hub) StartServer(ctx context.Context, port int) (*ServerView, error) {
+	if h.server != nil && h.server.Info().Running {
+		return h.ServerInfo(ctx)
 	}
-	srv := server.New(h.app, server.Options{})
-	if err := srv.Start(h.app.Settings.ServerBind()); err != nil {
+	srv, err := server.Start(h.app, port)
+	if err != nil {
 		return nil, err
 	}
 	h.server = srv
-	return h.ServerInfo(ctx), nil
+	return h.ServerInfo(ctx)
 }
 
 func (h *Hub) StopServer(ctx context.Context) error {
 	if h.server == nil {
 		return nil
 	}
-	h.server.Stop()
+	err := h.server.Stop()
 	h.server = nil
-	return nil
+	return err
 }
+
+// silence unused import in builds that drop some paths
+var (
+	_ = filepath.Join
+	_ = strings.TrimSpace
+	_ = time.Now
+)
