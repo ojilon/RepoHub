@@ -1,7 +1,14 @@
+//go:build windows || darwin || wailslinux
+
 // Command repohub-gui is the Wails v3 desktop application. It shares the
 // whole core (internal/...) with the repohub CLI and repohub serve; this
 // file only wires services into the Wails application and creates the
 // main window.
+//
+// Build tags: on Windows/macOS this always builds. On Linux the webview
+// needs webkit2gtk via pkg-config; plain `go build ./...` therefore skips
+// this package, and Linux desktop builds opt in with `-tags wailslinux`
+// after installing webkit2gtk (see README).
 package main
 
 import (

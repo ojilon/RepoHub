@@ -134,10 +134,17 @@ func (r *Runner) WithDir(dir string) *Runner {
 }
 
 func (r *Runner) env() []string {
-	env := os.Environ()
-	if r.Dir != "" {
-		// Keep git from picking up unrelated repos via GIT_DIR/GIT_WORK_TREE.
-		env = append(env, "GIT_DIR=", "GIT_WORK_TREE=")
+	// Drop inherited GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE so commands always
+	// resolve the repository from the working directory (an inherited value
+	// from another repo would hijack us; an empty value breaks git init).
+	var env []string
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "GIT_DIR=") ||
+			strings.HasPrefix(kv, "GIT_WORK_TREE=") ||
+			strings.HasPrefix(kv, "GIT_INDEX_FILE=") {
+			continue
+		}
+		env = append(env, kv)
 	}
 	return append(env, r.ExtraEnv...)
 }

@@ -5,6 +5,7 @@
 package gitread
 
 import (
+	"container/heap"
 	"errors"
 	"fmt"
 	"io"
@@ -14,7 +15,6 @@ import (
 
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
-	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/object"
 )
 
@@ -96,34 +96,84 @@ func (r *Repo) Log(limit int) ([]Commit, error) {
 	return r.LogFrom("", limit)
 }
 
-// LogFrom returns up to limit commits from a revision ("" = HEAD).
+// LogFrom returns up to limit commits from a revision ("" = HEAD), newest
+// first by committer date. The walk is shallow-clone aware: commits listed
+// in .git/shallow are treated as roots (their parents do not exist locally),
+// which go-git's built-in iterator does not handle — it fails with
+// "object not found" at the boundary.
 func (r *Repo) LogFrom(rev string, limit int) ([]Commit, error) {
-	opts := &git.LogOptions{Order: git.LogOrderCommitterTime}
-	if rev != "" {
+	start := plumbing.ZeroHash
+	if rev == "" {
+		ref, err := r.g.Head()
+		if err != nil {
+			return nil, fmt.Errorf("read HEAD: %w", err)
+		}
+		start = ref.Hash()
+	} else {
 		h, err := r.g.ResolveRevision(plumbing.Revision(rev))
 		if err != nil {
 			return nil, fmt.Errorf("resolve %q: %w", rev, err)
 		}
-		opts.From = *h
+		start = *h
 	}
-	iter, err := r.g.Log(opts)
-	if err != nil {
-		return nil, fmt.Errorf("log: %w", err)
-	}
-	defer iter.Close()
-	var out []Commit
-	err = iter.ForEach(func(c *object.Commit) error {
-		out = append(out, convertCommit(c))
-		if limit > 0 && len(out) >= limit {
-			return io.EOF // stops iteration without error
+	shallow := map[plumbing.Hash]bool{}
+	if hs, err := r.g.Storer.Shallow(); err == nil {
+		for _, h := range hs {
+			shallow[h] = true
 		}
-		return nil
-	})
-	if err != nil && !errors.Is(err, io.EOF) {
-		return nil, err
+	}
+
+	first, err := r.g.CommitObject(start)
+	if err != nil {
+		return nil, fmt.Errorf("commit %s: %w", start.String(), err)
+	}
+	h := &commitHeap{}
+	heapPush(h, first)
+	seen := map[plumbing.Hash]bool{}
+	var out []Commit
+	for h.Len() > 0 && (limit <= 0 || len(out) < limit) {
+		c := heapPop(h)
+		if seen[c.Hash] {
+			continue
+		}
+		seen[c.Hash] = true
+		out = append(out, convertCommit(c))
+		if shallow[c.Hash] {
+			continue // parents are not in this clone
+		}
+		for _, ph := range c.ParentHashes {
+			if seen[ph] {
+				continue
+			}
+			pc, err := r.g.CommitObject(ph)
+			if err != nil {
+				return out, fmt.Errorf("parent %s: %w", ph.String(), err)
+			}
+			heapPush(h, pc)
+		}
 	}
 	return out, nil
 }
+
+// commitHeap orders commits newest-first by committer date.
+type commitHeap struct{ items []*object.Commit }
+
+func (h *commitHeap) Len() int { return len(h.items) }
+func (h *commitHeap) Less(i, j int) bool {
+	return h.items[i].Committer.When.After(h.items[j].Committer.When)
+}
+func (h *commitHeap) Swap(i, j int)      { h.items[i], h.items[j] = h.items[j], h.items[i] }
+func (h *commitHeap) Push(x interface{}) { h.items = append(h.items, x.(*object.Commit)) }
+func (h *commitHeap) Pop() interface{} {
+	old := h.items
+	n := len(old)
+	x := old[n-1]
+	h.items = old[:n-1]
+	return x
+}
+
+func heapPush(h *commitHeap, c *object.Commit) { heap.Push(h, c) }
+func heapPop(h *commitHeap) *object.Commit     { return heap.Pop(h).(*object.Commit) }
 
 // Commit returns a single commit by revision (hash, branch, tag, HEAD...).
 func (r *Repo) Commit(rev string) (*Commit, error) {
@@ -220,14 +270,16 @@ func (r *Repo) Status() (*WorkingTreeStatus, error) {
 	for _, p := range paths {
 		fs := st[p]
 		f := FileStatus{Path: p, Index: " ", Worktree: " "}
-		if fs.Staging != object.Unmodified {
+		// go-git marks untracked files in BOTH columns; only a real index
+		// change counts as staged.
+		if fs.Staging != git.Unmodified && fs.Staging != git.Untracked {
 			f.Index = string(fs.Staging)
 			out.Staged++
 		}
 		switch fs.Worktree {
-		case object.Unmodified:
+		case git.Unmodified:
 			// nothing
-		case object.Untracked:
+		case git.Untracked:
 			f.Worktree = "?"
 			out.Untracked++
 		default:
@@ -241,10 +293,10 @@ func (r *Repo) Status() (*WorkingTreeStatus, error) {
 
 // FileNode is one entry of a directory listing.
 type FileNode struct {
-	Name   string `json:"name"`
-	Path   string `json:"path"`
-	IsDir  bool   `json:"isDir"`
-	Size   int64  `json:"size"`
+	Name  string `json:"name"`
+	Path  string `json:"path"`
+	IsDir bool   `json:"isDir"`
+	Size  int64  `json:"size"`
 }
 
 // Tree lists the direct children of dir ("" = repository root) at rev.
@@ -263,17 +315,11 @@ func (r *Repo) Tree(rev, dir string) ([]FileNode, error) {
 	}
 	dir = strings.Trim(dir, "/")
 	if dir != "" {
-		entry := tree.Entry(dir)
-		if entry == nil {
-			return nil, fmt.Errorf("path %q not found at %s", dir, rev)
+		sub, err := tree.Tree(dir)
+		if err != nil {
+			return nil, fmt.Errorf("path %q not found at %s: %w", dir, rev, err)
 		}
-		if !entry.Mode.IsFile() {
-			sub, err := r.g.TreeObject(entry.Hash)
-			if err != nil {
-				return nil, err
-			}
-			tree = sub
-		}
+		tree = sub
 	}
 	out := make([]FileNode, 0, len(tree.Entries))
 	for _, e := range tree.Entries {
@@ -281,7 +327,7 @@ func (r *Repo) Tree(rev, dir string) ([]FileNode, error) {
 		if dir != "" {
 			node.Path = dir + "/" + e.Name
 		}
-		if e.Mode == filemode.Regular || e.Mode == filemode.Executable || e.Mode == filemode.Symlink {
+		if node.IsDir == false {
 			if blob, err := r.g.BlobObject(e.Hash); err == nil {
 				node.Size = blob.Size
 			}
