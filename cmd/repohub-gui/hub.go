@@ -88,7 +88,7 @@ type DashboardData struct {
 	DiskBytes    int64           `json:"diskBytes"`
 	DirtyRepos   int             `json:"dirtyRepos"`
 	BehindRepos  int             `json:"behindRepos"`
-	OpenPRs      int             `json:"openPRs"`
+	OpenPRs      int             `json:"openPrs"`
 	RunningTasks int             `json:"runningTasks"`
 	Net          netstate.Status `json:"net"`
 	Rows         []RepoRow       `json:"rows"`
