@@ -9,6 +9,7 @@ on:
   push:
     paths:
       - '.github/workflows/bootstrap-deps.yml'
+      - 'go.mod'
   workflow_dispatch:
 permissions:
   contents: write
