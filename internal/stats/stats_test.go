@@ -53,7 +53,7 @@ func TestComputeLanguagesAndSize(t *testing.T) {
 	dir := t.TempDir()
 	r := initRepo(t, dir)
 	commitFile(t, r, "main.go", strings.Repeat("package main\n", 10), "go") // 130 bytes
-	commitFile(t, r, "app.ts", strings.Repeat("export {}\n", 5), "ts")      // 55 bytes
+	commitFile(t, r, "app.ts", strings.Repeat("export {}\n", 5), "ts")      // 50 bytes
 	// .git dir gets counted in GitDirBytes only.
 	if err := os.MkdirAll(filepath.Join(dir, ".git", "extra"), 0o755); err != nil {
 		t.Fatal(err)
@@ -72,7 +72,7 @@ func TestComputeLanguagesAndSize(t *testing.T) {
 	if snap.Languages[0].Name != "Go" { // Go is bigger
 		t.Fatalf("sorted wrong: %+v", snap.Languages)
 	}
-	if snap.SizeBytes != 130+55 {
+	if snap.SizeBytes != 130+50 {
 		t.Fatalf("size = %d", snap.SizeBytes)
 	}
 	if snap.GitDirBytes < 5 {
