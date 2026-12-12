@@ -246,6 +246,13 @@ func TestScanRootDefaultsDepthStopsAtReposAndAppliesHints(t *testing.T) {
 	if _, err := reg.ScanRoot(" "); err == nil {
 		t.Fatal("expected an empty scan root to fail")
 	}
+	file := filepath.Join(t.TempDir(), "not-a-directory")
+	if err := os.WriteFile(file, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.ScanRoot(file); err == nil {
+		t.Fatal("expected a non-directory scan root to fail")
+	}
 
 	deepPath := filepath.Join(root, "ref", "a", "b", "c", "d", "e", "f", "deep")
 	initRepo(t, deepPath, nil)
