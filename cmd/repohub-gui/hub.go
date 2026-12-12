@@ -79,6 +79,7 @@ func init() {
 	application.RegisterBindingMethodID((*Hub).ServerInfo, 1032)
 	application.RegisterBindingMethodID((*Hub).StartServer, 1033)
 	application.RegisterBindingMethodID((*Hub).StopServer, 1034)
+	application.RegisterBindingMethodID((*Hub).ScanPath, 1035)
 }
 
 // ---------- dashboard ----------
@@ -186,10 +187,42 @@ type ScanResult struct {
 func (h *Hub) ScanFolders(ctx context.Context) (*ScanResult, error) {
 	folders := h.app.Settings.ScanFolders()
 	if len(folders) == 0 {
-		return &ScanResult{}, nil
+		return &ScanResult{Added: []repos.Repo{}}, nil
 	}
-	res, err := h.app.Repos.ScanFolders(folders, 4)
+	res, err := h.app.Repos.ScanFolders(folders, 0)
 	if err != nil {
+		return nil, err
+	}
+	return &ScanResult{Added: res.Added, Skipped: res.Skipped}, nil
+}
+
+func (h *Hub) ScanPath(ctx context.Context, path string) (*ScanResult, error) {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return nil, fmt.Errorf("scan path is required")
+	}
+	root, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	root = filepath.Clean(root)
+	res, err := h.app.Repos.ScanRoot(root)
+	if err != nil {
+		return nil, err
+	}
+
+	folders := h.app.Settings.ScanFolders()
+	for _, folder := range folders {
+		existing, err := filepath.Abs(folder)
+		if err == nil {
+			existing = filepath.Clean(existing)
+			if existing == root || (filepath.Separator == '\\' && strings.EqualFold(existing, root)) {
+				return &ScanResult{Added: res.Added, Skipped: res.Skipped}, nil
+			}
+		}
+	}
+	folders = append(folders, root)
+	if err := h.app.Settings.SetScanFolders(folders); err != nil {
 		return nil, err
 	}
 	return &ScanResult{Added: res.Added, Skipped: res.Skipped}, nil

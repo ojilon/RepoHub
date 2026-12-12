@@ -239,3 +239,47 @@ func TestScanDepthLimit(t *testing.T) {
 		t.Fatalf("added = %+v", res.Added)
 	}
 }
+
+func TestScanRootDefaultsDepthStopsAtReposAndAppliesHints(t *testing.T) {
+	reg := newRegistry(t)
+	root := t.TempDir()
+	if _, err := reg.ScanRoot(" "); err == nil {
+		t.Fatal("expected an empty scan root to fail")
+	}
+
+	deepPath := filepath.Join(root, "ref", "a", "b", "c", "d", "e", "f", "deep")
+	initRepo(t, deepPath, nil)
+	vendorPath := filepath.Join(root, "vendor", "vendored")
+	initRepo(t, vendorPath, nil)
+	forkPath := filepath.Join(root, "forks", "my-fork")
+	initRepo(t, forkPath, nil)
+
+	outerPath := filepath.Join(root, "outer")
+	initRepo(t, outerPath, nil)
+	initRepo(t, filepath.Join(outerPath, "nested"), nil)
+
+	res, err := reg.ScanRoot(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Added) != 4 {
+		t.Fatalf("added = %+v", res.Added)
+	}
+
+	got := make(map[string]Repo, len(res.Added))
+	for _, repo := range res.Added {
+		got[repo.Name] = repo
+	}
+	if _, ok := got["nested"]; ok {
+		t.Fatal("scanner descended into a registered repository")
+	}
+	if repo := got["deep"]; repo.Kind != KindReference || len(repo.Tags) != 1 || repo.Tags[0] != "reference" {
+		t.Fatalf("deep repo hints = %+v", repo)
+	}
+	if repo := got["vendored"]; repo.Kind != KindReference || len(repo.Tags) != 1 || repo.Tags[0] != "vendor" {
+		t.Fatalf("vendor repo hints = %+v", repo)
+	}
+	if repo := got["my-fork"]; repo.Kind != KindFork || len(repo.Tags) != 1 || repo.Tags[0] != "fork" {
+		t.Fatalf("fork repo hints = %+v", repo)
+	}
+}
