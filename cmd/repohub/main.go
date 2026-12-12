@@ -17,6 +17,7 @@ import (
 	"github.com/ojilon/RepoHub/internal/gitcli"
 	"github.com/ojilon/RepoHub/internal/netstate"
 	"github.com/ojilon/RepoHub/internal/repos"
+	"github.com/ojilon/RepoHub/internal/server"
 	"github.com/ojilon/RepoHub/internal/stats"
 )
 
@@ -29,6 +30,7 @@ Usage:
   repohub scan [folder]...           Scan folders for repositories (default: settings)
   repohub stats [name] [--json]      Show dashboard statistics
   repohub fetch [name]               Fetch remotes for one/all repositories (network)
+  repohub serve [--addr host:port]   Start the phone server (see docs/api.md)
   repohub help                       Show this help
 
 Global env:
@@ -56,6 +58,8 @@ func main() {
 		err = cmdStats(args[1:])
 	case "fetch":
 		err = cmdFetch(args[1:])
+	case "serve":
+		err = cmdServe(args[1:])
 	case "help", "-h", "--help":
 		fmt.Print(usage)
 	default:
@@ -372,6 +376,24 @@ func cmdFetch(args []string) error {
 	}
 	fmt.Printf("fetched %d/%d repositories\n", fetched, len(repos))
 	return nil
+}
+
+func cmdServe(args []string) error {
+	app, err := core.Open()
+	if err != nil {
+		return err
+	}
+	defer app.Close()
+
+	addr := app.Settings.ServerBind()
+	for i, a := range args {
+		if a == "--addr" && i+1 < len(args) {
+			addr = args[i+1]
+		}
+	}
+	srv := server.New(app, server.Options{})
+	fmt.Println("RepoHub phone server (scaffold) - docs/api.md")
+	return srv.Serve(addr)
 }
 
 func remoteNames(path string, git *gitcli.Runner) ([]string, error) {
