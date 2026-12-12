@@ -64,6 +64,30 @@ var migrations = []string{
 		data        TEXT NOT NULL -- JSON blob of stats snapshot
 	);
 	`,
+	// v2: local pull requests + comments.
+	`
+	CREATE TABLE IF NOT EXISTS prs (
+		id           INTEGER PRIMARY KEY AUTOINCREMENT,
+		repo_id      INTEGER NOT NULL,
+		base         TEXT NOT NULL,
+		compare      TEXT NOT NULL,
+		title        TEXT NOT NULL,
+		notes        TEXT NOT NULL DEFAULT '',
+		status       TEXT NOT NULL DEFAULT 'open',
+		merge_commit TEXT NOT NULL DEFAULT '',
+		created_at   TEXT NOT NULL,
+		updated_at   TEXT NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_prs_repo ON prs(repo_id);
+	CREATE TABLE IF NOT EXISTS pr_comments (
+		id         INTEGER PRIMARY KEY AUTOINCREMENT,
+		pr_id      INTEGER NOT NULL,
+		body       TEXT NOT NULL,
+		author     TEXT NOT NULL DEFAULT 'local',
+		created_at TEXT NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_comments_pr ON pr_comments(pr_id);
+	`,
 }
 
 // Migrate applies pending schema migrations.

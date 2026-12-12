@@ -85,6 +85,22 @@ func (r *Runner) Output(args ...string) ([]byte, error) {
 
 // OutputContext is Output with a context (deadline/cancellation).
 func (r *Runner) OutputContext(ctx context.Context, args ...string) ([]byte, error) {
+	out, stderr, err := r.OutputAllowFail(ctx, args...)
+	if err != nil {
+		msg := strings.TrimSpace(stderr)
+		if msg == "" {
+			msg = strings.TrimSpace(string(out))
+		}
+		return nil, fmt.Errorf("git %s: %v: %s", strings.Join(args, " "), err, msg)
+	}
+	return out, nil
+}
+
+// OutputAllowFail runs git and returns stdout even when the command fails
+// (needed for commands like `git merge-tree --write-tree` where a non-zero
+// exit is an answer, not an error). The returned error still carries the
+// exit status; stderr is returned separately.
+func (r *Runner) OutputAllowFail(ctx context.Context, args ...string) (stdout []byte, stderr string, err error) {
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, DefaultTimeout)
@@ -97,21 +113,17 @@ func (r *Runner) OutputContext(ctx context.Context, args ...string) ([]byte, err
 	cmd.Env = append(cmd.Env, "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=")
 	setSysProcAttr(cmd)
 
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	err := cmd.Run()
-	if err != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if msg == "" {
-			msg = strings.TrimSpace(stdout.String())
-		}
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	runErr := cmd.Run()
+	if runErr != nil {
 		if ctx.Err() != nil {
-			return nil, fmt.Errorf("git %s: %w", strings.Join(args, " "), ctx.Err())
+			return outBuf.Bytes(), errBuf.String(), fmt.Errorf("git %s: %w", strings.Join(args, " "), ctx.Err())
 		}
-		return nil, fmt.Errorf("git %s: %v: %s", strings.Join(args, " "), err, msg)
+		return outBuf.Bytes(), errBuf.String(), runErr
 	}
-	return stdout.Bytes(), nil
+	return outBuf.Bytes(), "", nil
 }
 
 // Run is Output ignoring stdout (for mutating commands like merge/fetch).
