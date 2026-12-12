@@ -1,0 +1,10 @@
+@import "tailwindcss";
+
+html, body, #root { height: 100%; }
+body { font-family: ui-sans-serif, system-ui, "Segoe UI", sans-serif; }
+
+.diff-add { background-color: rgba(34, 197, 94, 0.12); }
+.diff-del { background-color: rgba(239, 68, 68, 0.12); }
+.diff-hunk { background-color: rgba(59, 130, 246, 0.10); color: #93c5fd; }
+.diff-meta { color: #a1a1aa; }
+pre.scroll { overflow: auto; }

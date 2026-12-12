@@ -41,10 +41,18 @@ type Server struct {
 	app *core.App
 	opt Options
 
-	mu    sync.Mutex
-	code  string
-	tries int
-	token string
+	mu     sync.Mutex
+	code   string
+	tries  int
+	token  string
+	srv    *http.Server
+	lanURL string
+}
+
+// ServerInfo is what the UI/terminal banner shows.
+type ServerInfo struct {
+	LanURL      string `json:"lanUrl"`
+	PairingCode string `json:"pairingCode"`
 }
 
 // New creates a server over the shared core.
@@ -74,46 +82,70 @@ func (s *Server) Handler() http.Handler {
 	return mux
 }
 
-// Serve binds addr, prints the pairing banner and blocks until SIGINT.
-func (s *Server) Serve(addr string) error {
+// Start binds addr and serves in the background (non-blocking; used by
+// the GUI). Use Serve for the CLI (blocking + banner + Ctrl-C).
+func (s *Server) Start(addr string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.srv != nil {
+		return nil // already running
+	}
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
 	}
-	actual := ln.Addr().String()
-	lan, _ := netstate.LocalIPv4()
-	host, port, _ := net.SplitHostPort(actual)
-	displayHost := lan
-	if displayHost == "" || host == "0.0.0.0" || host == "::" {
-		if displayHost == "" {
-			displayHost = "127.0.0.1"
-		}
-	} else {
-		displayHost = lan
-	}
-	lanURL := fmt.Sprintf("http://%s:%s", displayHost, port)
-	if s.opt.OnPairing != nil {
-		s.opt.OnPairing(lanURL, s.code)
-	} else {
-		fmt.Printf("RepoHub server listening on %s\n", actual)
-		fmt.Printf("LAN URL:   %s\n", lanURL)
-		fmt.Printf("Pairing code: %s\n", s.code)
-		fmt.Printf("Pair with: curl -s -X POST %s/api/pair -H 'Content-Type: application/json' -d '{\"code\":\"%s\"}'\n", lanURL, s.code)
-	}
+	s.lanURL = lanURLFor(ln.Addr())
+	s.srv = &http.Server{Handler: s.Handler()}
+	go func(srv *http.Server) { _ = srv.Serve(ln) }(s.srv)
+	return nil
+}
 
-	srv := &http.Server{Handler: s.Handler()}
-	go func() {
-		ch := make(chan os.Signal, 1)
-		signal.Notify(ch, os.Interrupt, syscall.SIGTERM)
-		<-ch
-		fmt.Println("\nshutting down...")
-		_ = srv.Close()
-	}()
-	err = srv.Serve(ln)
-	if err == http.ErrServerClosed {
-		return nil
+// Stop shuts the server down (idempotent).
+func (s *Server) Stop() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.srv != nil {
+		_ = s.srv.Close()
+		s.srv = nil
 	}
-	return err
+}
+
+// Info returns the LAN URL + pairing code (valid after Start/Serve bind).
+func (s *Server) Info() ServerInfo {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return ServerInfo{LanURL: s.lanURL, PairingCode: s.code}
+}
+
+func lanURLFor(addr net.Addr) string {
+	lan, _ := netstate.LocalIPv4()
+	host, port, err := net.SplitHostPort(addr.String())
+	if err != nil {
+		return ""
+	}
+	if lan == "" || host == "0.0.0.0" || host == "::" {
+		lan = "127.0.0.1"
+	}
+	return fmt.Sprintf("http://%s:%s", lan, port)
+}
+
+// Serve binds addr, prints the pairing banner and blocks until SIGINT.
+func (s *Server) Serve(addr string) error {
+	if err := s.Start(addr); err != nil {
+		return err
+	}
+	info := s.Info()
+	fmt.Println("RepoHub server listening on", addr)
+	fmt.Printf("LAN URL:   %s\n", info.LanURL)
+	fmt.Printf("Pairing code: %s\n", info.PairingCode)
+	fmt.Printf("Pair with: curl -s -X POST %s/api/pair -H 'Content-Type: application/json' -d '{\"code\":\"%s\"}'\n", info.LanURL, info.PairingCode)
+
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, os.Interrupt, syscall.SIGTERM)
+	<-ch
+	fmt.Println("\nshutting down...")
+	s.Stop()
+	return nil
 }
 
 // ---------- auth ----------

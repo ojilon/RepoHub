@@ -33,10 +33,12 @@ go.work.sum
 # .idea/
 # .vscode/
 
-# Node / frontend build output (pnpm build copies into cmd/repohub-gui/dist)
+# Node / frontend dependencies (pnpm-lock.yaml IS committed for the
+# offline kit; run `pnpm install --offline` or with the registry)
 node_modules/
 frontend/dist/
-cmd/repohub-gui/dist/
+# NOTE: cmd/repohub-gui/dist IS committed (small, pre-built) so
+# `go build ./...` works without pnpm — rebuild it with `pnpm build`.
 
 # Local databases and app state
 *.db
@@ -49,3 +51,4 @@ cmd/repohub-gui/dist/
 
 # Temporary CI bootstrap artifacts (see .github/workflows/)
 .bootstrap/
+*.tsbuildinfo
